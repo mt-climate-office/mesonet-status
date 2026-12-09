@@ -184,6 +184,10 @@
   function announcePopup(stationId) {
     const s = stationById.get(stationId);
     if (!s) return;
+    if (isPartner(s)) {
+      MCO.announce(`${MCO.stationName(s)}, not a Mesonet station. Its data is on the ${s.partner.network} website.`);
+      return;
+    }
     const ts = latestById.get(stationId) ?? null;
     const when = ts == null ? 'no record' : `last reported ${relativeStamp(ts)}`;
     const { emergent, known } = splitMissing(stationId);
@@ -422,7 +426,12 @@
   }
 
   // ── State ────────────────────────────────────────────────────────────────
-  let stations    = [];                       // raw /api/stations response
+  let stations    = [];                       // raw /api/stations response + PARTNERS
+  // The four NDAWN stations that fill HydroMet cells (kit 1.5.0). The Mesonet
+  // has no data for them: they are hollow dots in their own legend row, out
+  // of every other count, and nothing is requested by their IDs.
+  const PARTNERS = MCO.partnerStations();
+  const isPartner = (s) => MCO.isPartnerStation(s);
   let latestById  = new Map();                // station id → datetime ms
   let latestRecordById = new Map();           // station id → full wide /latest/ record
   let stationById = new Map();                // station id → meta object
@@ -551,12 +560,13 @@
 
   // ── Legend category visibility (Plotly-style toggles) ────────────────────
   // Each mode has its own visible-category set. Missing URL param = all visible.
-  const ALL_STATUS_CATS = ['fresh', 'stale', 'null'];
-  const ALL_TIME_CATS   = ['0', '1', '2', '3', '4', 'null'];
+  // 'partner' (kit 1.5.0): the NDAWN stations, a row of their own in every mode.
+  const ALL_STATUS_CATS = ['fresh', 'stale', 'null', 'partner'];
+  const ALL_TIME_CATS   = ['0', '1', '2', '3', '4', 'null', 'partner'];
   // No 'null' in health: a station with no record IS a total outage.
-  const ALL_HEALTH_CATS = HEALTH_CLASSES.map(c => c.key);
+  const ALL_HEALTH_CATS = [...HEALTH_CLASSES.map(c => c.key), 'partner'];
   // Power keeps a 'null': no power feed is not a power fault.
-  const ALL_POWER_CATS  = POWER_CLASSES.map(c => c.key);
+  const ALL_POWER_CATS  = [...POWER_CLASSES.map(c => c.key), 'partner'];
   function parseCatSet(urlKey, allKeys) {
     const tokens = MCO.splitTokens(urlParams.get(urlKey));
     if (tokens === null) return new Set(allKeys);
@@ -825,11 +835,14 @@
     ? ['==', ['get', 'powerKey'], 'null']
     : ['==', ['get', 'minutesSince'], null];
   const hasNoRecordMode = (mode) => mode !== 'health';
+  // A partner station (NDAWN) is the same hollow ring in every mode; its
+  // legend row, tooltip and detail say whose it is.
+  const isPartnerFeature = ['==', ['get', 'partner'], true];
   function stationPaint() {
     const hollow = hasNoRecordMode(activeMode);
     return MCO.map.stationPaint({
-      fill: paintColorForMode(activeMode),
-      strokeWidth: hollow ? ['case', noRecordFor(activeMode), 2, 1.2] : 1.2,
+      fill: ['case', isPartnerFeature, CLEAR, paintColorForMode(activeMode)],
+      strokeWidth: ['case', isPartnerFeature, 2, hollow ? ['case', noRecordFor(activeMode), 2, 1.2] : 1.2],
     });
   }
 
@@ -923,7 +936,7 @@
         MCO.fetchJSON(STATIONS_URL, { cache: 'no-store' }),
         MCO.fetchJSON(LATEST_URL,   { cache: 'no-store' }),
       ]);
-      stations = st;
+      stations = st.concat(PARTNERS);
       ingestLatest(latest);
       indexStations();
       // Seed element lists from the localStorage cache BEFORE the first
@@ -1172,7 +1185,7 @@
     // 2. Fetch whatever is missing or expired. An expired list stays on the
     // map until its replacement lands (refreshLatest calls this every 5 min).
     const firstLoad = !_elementsAnnounced;
-    let needed = stations.map(s => s.station).filter(id => elementsExpired(id, now));
+    let needed = stations.filter(s => !isPartner(s)).map(s => s.station).filter(id => elementsExpired(id, now));
     _elementsProgress = { done: 0, total: needed.length, loading: needed.length > 0 };
     // Only the first load shows progress: an hourly refresh is one request.
     if (!firstLoad) _elementsProgress.loading = false;
@@ -1319,6 +1332,13 @@
   // Feature properties for the stations source and the spider feet (the kit
   // adds colocationCount / colocationIndex / bucket / colocationId).
   function stationProps(s) {
+    if (isPartner(s)) {
+      return {
+        station: s.station, name: s.name, sub_network: s.sub_network, partner: true,
+        datetime: null, minutesSince: null, missingCount: 0,
+        staleStatus: 'partner', timeBinKey: 'partner', healthKey: 'partner', powerKey: 'partner',
+      };
+    }
     const ts   = latestById.get(s.station) ?? null;
     const mins = minutesSince(ts);
     return {
@@ -1374,6 +1394,18 @@
   function renderSRTable() {
     const visible = shownStations().sort((a, b) => a.name.localeCompare(b.name));
     srTwin.render(visible.map((s) => {
+      if (isPartner(s)) {
+        const net = s.partner.network;
+        return {
+          station: s.station,
+          label: `${MCO.stationName(s)}, ${net} station ${s.partner.id}`,
+          net: s.sub_network,
+          status: `not a Mesonet station; data at ${net}`,
+          when: null, health: null, missing: null, known: null,
+          power: null, volt: null, vmin: null, site: null,
+          county: s.county,
+        };
+      }
       const ts = latestById.get(s.station) ?? null;
       const mins = minutesSince(ts);
       const bucket = statusBucket(mins);
@@ -1421,6 +1453,7 @@
   function countHealth() {
     const counts = { operational: 0, known: 0, partial: 0, outage: 0, total: 0, unknown: 0, noFlags: 0 };
     for (const s of shownStations()) {
+      if (isPartner(s)) continue;
       const mins = minutesSince(latestById.get(s.station) ?? null);
       const key = healthKey(s.station, mins);
       counts[key]++;
@@ -1469,7 +1502,7 @@
     const allNetworks = [...new Set(stations.map(s => s.sub_network).filter(Boolean))].sort();
     const byNet = {};
     for (const s of stations) {
-      if (!s.sub_network) continue;
+      if (!s.sub_network || isPartner(s)) continue;
       byNet[s.sub_network] = (byNet[s.sub_network] || 0) + 1;
     }
     subnetFiltersEl.innerHTML = '';
@@ -1569,7 +1602,10 @@
     limit: SEARCH_MAX_RESULTS,
     items: () => stations
       .filter((s) => stationById.has(s.station))
-      .map((s) => ({ id: s.station, label: s.name, meta: `${s.station} · ${s.sub_network || '—'}` })),
+      .map((s) => ({
+        id: s.station, label: MCO.stationName(s),
+        meta: isPartner(s) ? `${s.partner.network} station ${s.partner.id}` : `${s.station} · ${s.sub_network || '—'}`,
+      })),
     value: () => _selectedStation,
     onSelect: (id) => selectStation(id),
   });
@@ -1659,6 +1695,7 @@
   function detailNode(stationId) {
     const s = stationById.get(stationId);
     if (!s) return document.createDocumentFragment();
+    if (isPartner(s)) return partnerDetail(s);
     const ts = latestById.get(stationId) ?? null;
     const mins = minutesSince(ts);
     const status = statusBucket(mins);
@@ -1741,6 +1778,32 @@
       box.append(ul);
       root.insertBefore(box, before);
     }
+    return frag;
+  }
+
+  // A partner station's detail: whose it is and where its data is. The
+  // Mesonet has no reports, sensors or power for it.
+  function partnerDetail(s) {
+    const net = s.partner.network;
+    const elev = (typeof s.elevation === 'number') ? `${s.elevation.toFixed(0)} m` : null;
+    const frag = MCO.map.popupContent({
+      title: null,
+      subtitle: `${net} station ${s.partner.id}`,
+      facts: [['County', s.county], ['Elevation', elev], ['Records since', MCO.formatDateStr(s.date_installed)]],
+      actions: MCO.partnerLinks(s),
+    });
+    const root = frag.querySelector('.mco-popup');
+    const before = root.querySelector('.mco-facts');
+    const tags = el('div', 'pop-tags');
+    tags.append(el('span', 'pop-badge', net));
+    const note = el('p', 'pop-missing pop-missing-note');
+    const a = el('a', null, net);
+    a.href = s.partner.homeUrl;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    note.append('Installed and maintained by ', a, ` (${s.partner.operator}), not the Mesonet. The Mesonet has no data for it.`);
+    root.insertBefore(tags, before);
+    root.insertBefore(note, before);
     return frag;
   }
 
@@ -2420,7 +2483,7 @@
     },
   });
   function fillSheet(stationId) {
-    sheetTitle.textContent = stationById.get(stationId).name;
+    sheetTitle.textContent = MCO.stationName(stationById.get(stationId));
     sheetBody.replaceChildren(detailNode(stationId));
   }
 
@@ -2555,6 +2618,9 @@
     const stationId = f.properties.station;
     const s = stationById.get(stationId);
     if (!s) return null;
+    if (isPartner(s)) {
+      return { name: MCO.stationName(s), sub: `${s.partner.network} station ${s.partner.id}`, line: ['Not a Mesonet station', `Data at ${s.partner.network}`] };
+    }
     const ts = latestById.get(stationId) ?? null;
     const fresh = healthKey(stationId, minutesSince(ts)) !== 'outage';
     const { emergent, known } = fresh ? splitMissing(stationId) : { emergent: [], known: [] };
@@ -2705,6 +2771,9 @@
     if (hasNoRecordMode(activeMode)) {
       rows.push({ key: 'null', color: null, label: activeMode === 'power' ? powerClass('null').label : 'No record' });
     }
+    // The partner stations' row: hollow, like No record, and counted apart.
+    const nets = [...new Set(PARTNERS.map((p) => p.partner.network))].join(', ');
+    rows.push({ key: 'partner', color: null, label: `${nets} (data at ${nets})` });
     legendTitleEl.textContent = MODES[activeMode].title;
     const rowEls = rows.map((r) => {
       const row = document.createElement('button');
@@ -2715,7 +2784,7 @@
       // and No record the hollow ring stationPaint draws.
       const sw = document.createElement('span');
       sw.className = 'mco-legend-swatch';
-      if (r.key === 'null') {
+      if (r.key === 'null' || r.key === 'partner') {
         sw.dataset.shape = 'hollow';
         sw.style.setProperty('--swatch', cssVar('--dot-stroke', 'currentColor'));
       } else {
@@ -2767,6 +2836,7 @@
     const counts = {};
     let total = 0;
     for (const s of shownStations()) {
+      if (isPartner(s)) { counts.partner = (counts.partner || 0) + 1; continue; }
       const mins = minutesSince(latestById.get(s.station) ?? null);
       const key = prop === 'staleStatus' ? statusBucket(mins)
         : prop === 'timeBinKey' ? timeBinKey(mins)
@@ -2783,7 +2853,8 @@
     for (const row of legendRowsEl.querySelectorAll('.mco-legend-row')) {
       const n = counts[row.dataset.key] || 0;
       row.querySelector('.mco-legend-count').textContent = String(n);
-      row.querySelector('.legend-pct').textContent = total ? `(${Math.round((n / total) * 100)}%)` : '';
+      // A share of the Mesonet's stations: the partner row has none.
+      row.querySelector('.legend-pct').textContent = total && row.dataset.key !== 'partner' ? `(${Math.round((n / total) * 100)}%)` : '';
     }
     renderLegendNote();
   }
