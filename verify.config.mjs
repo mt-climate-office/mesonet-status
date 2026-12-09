@@ -168,9 +168,12 @@ export default {
       const keys = lg.rows.map((r) => r.key).join();
       const colors = lg.rows.slice(0, 4).map((r) => r.color.toLowerCase()).join();
       const sum = lg.rows.reduce((a, r) => a + r.n, 0);
-      check(`${tag} Power legend: ${keys} in roma bins 0/2/3/4 (${colors}), No power data hollow, counts sum ${sum} = ${lg.drawn} drawn`,
-        lg.title === 'Station power' && keys === 'ok,low,silent,critical,null' && colors === want.join().toLowerCase()
+      // The last row is the four NDAWN stations (kit 1.5.0 partner stations):
+      // hollow, and exactly four.
+      check(`${tag} Power legend: ${keys} in roma bins 0/2/3/4 (${colors}), No power data and NDAWN hollow, counts sum ${sum} = ${lg.drawn} drawn`,
+        lg.title === 'Station power' && keys === 'ok,low,silent,critical,null,partner' && colors === want.join().toLowerCase()
           && lg.rows.slice(0, 4).every((r) => r.shape === 'circle') && lg.rows[4].shape === 'hollow'
+          && lg.rows[5].shape === 'hollow' && lg.rows[5].n === 4
           && lg.rows[0].n > 0 && lg.rows[4].n > 0 && sum === lg.drawn, JSON.stringify(lg.rows));
       check(`${tag} Power mode load requested no Parquet or ECharts (${JSON.stringify(lg.loaded)})`, lg.loaded.length === 0);
       await close();
