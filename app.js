@@ -10,7 +10,7 @@
   // ── Constants ────────────────────────────────────────────────────────────
   // The Mesonet host for the dashboard and the API. At the cutover this becomes
   // 'https://mesonet.climate.umt.edu'. Change it here, and in the CSP and README.
-  const MESONET_ORIGIN  = 'https://mesonet2.climate.umt.edu';
+  const MESONET_ORIGIN  = 'https://mesonet.climate.umt.edu';
   // The unversioned routes this app has always called (the CSP connect-src
   // in index.html must allow MESONET_ORIGIN).
   const API_BASE        = `${MESONET_ORIGIN}/api`;

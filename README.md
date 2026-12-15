@@ -42,10 +42,10 @@ Values are case-insensitive. Lists take `+`, spaces or commas.
 
 ## Data
 
-- Stations: https://mesonet2.climate.umt.edu/api/stations/?type=json
-- Latest record, polled every 5 minutes: https://mesonet2.climate.umt.edu/api/latest/?type=json
-- Expected sensors and flagged outages: https://mesonet2.climate.umt.edu/api/elements/?all=true&type=json
-- Per-station fallback when `all=true` is not served: `https://mesonet2.climate.umt.edu/api/elements/<station>/?type=json`
+- Stations: https://mesonet.climate.umt.edu/api/stations/?type=json
+- Latest record, polled every 5 minutes: https://mesonet.climate.umt.edu/api/latest/?type=json
+- Expected sensors and flagged outages: https://mesonet.climate.umt.edu/api/elements/?all=true&type=json
+- Per-station fallback when `all=true` is not served: `https://mesonet.climate.umt.edu/api/elements/<station>/?type=json`
 - State, reservation and county outlines in `data/`, built by `data.R`.
 - Station power (HydroMet), every 2 hours: https://data2.climate.umt.edu/mesonet/power/
   - `latest.json` and `stations.json` drive Power mode.
@@ -53,7 +53,7 @@ Values are case-insensitive. Lists take `+`, spaces or commas.
 
 Each poll is merged into the stored records, because the latest endpoint sometimes drops a station.
 Sensor lists are cached in `localStorage` as `mco-status-elements-v2`. Clear it to force a refetch.
-Station details link to the dashboard at `https://mesonet2.climate.umt.edu/dash/?s=<id>`.
+Station details link to the dashboard at `https://mesonet.climate.umt.edu/dash/?s=<id>`.
 Cutover: change `MESONET_ORIGIN` in `app.js` and the CSP `connect-src`.
 
 Power classes use the newest power record and its 24-hour minimum (`POWER_RULES` in `app.js`).
