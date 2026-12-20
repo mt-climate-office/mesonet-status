@@ -224,6 +224,7 @@
   const infoDialog = MCO.initInfoModal({
     dialog: infoModal, trigger: btnInfo,
     intro: { key: 'mco-status-seen-intro', skip: hasDeepLink, defer: true },
+    affiliation: true,   // the UM mark and statement close the help (HOUSE-STYLE §1)
   });
   document.getElementById('info-credit').textContent = MCO.credit({ source: 'Montana Mesonet' });
   // The API docs link in the help is built from MESONET_ORIGIN, not typed.
