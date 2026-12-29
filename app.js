@@ -62,7 +62,7 @@
   // (older API: no windows) keeps the 24 h TTL: 245 stations at concurrency
   // 8 loads in ~10 s cold. The kit's default 60 s fetch timeout would let one
   // hung request stall a worker for a minute, hence 15 s.
-  const ELEMENTS_CACHE_KEY        = 'mco-status-elements-v2';
+  const ELEMENTS_CACHE_KEY        = 'mco-status-elements-v3';
   const ELEMENTS_TTL_MS           = 24 * 60 * 60 * 1000;
   const OUTAGES_TTL_MS            = 60 * 60 * 1000;
   const ELEMENTS_CONCURRENCY      = 8;
@@ -290,6 +290,10 @@
     const [start, end] = range;
     return typeof start === 'string' && start <= today && (end == null || end >= today);
   }
+  // One flagged sensor as text, for the popup and the table:
+  // "Soil probe C @ -20 cm, SN 17010512: flagged since December 17, 2026 (twin reporting)".
+  const knownText = (e) => `${e.label}${e.sn ? `, SN ${e.sn}` : ''}: flagged since ${MCO.formatDateStr(e.since)}${e.twin ? ' (twin reporting)' : ''}`;
+
   // The date an element became a known outage, or null if it isn't one.
   // EVERY registration must be inside an active window: at a dual-chain depth
   // with one chain flagged, the other chain still reports into the combined
@@ -306,20 +310,62 @@
     }
     return since;
   }
-  // The station's silent sensors, split: `emergent` (no flag: news) first,
-  // then `known` (each with .since, an ISO date).
+  // The earliest start among a registration's active windows, or null.
+  function activeSince(ranges, today) {
+    const active = (ranges || []).filter((r) => windowActive(r, today));
+    return active.length ? active.map((r) => r[0]).sort()[0] : null;
+  }
+  // Every sensor (registration) at the station with an active AirTable
+  // window, whether or not its element is silent: one chain of a dual soil
+  // depth can be out while its twin keeps the combined value reporting.
+  // Grouped by serial number, so one soil probe's temperature, VWC and EC
+  // read as one sensor. Each: {label, sn, addr, since, twin}; `twin` = a
+  // partner registration at the same element isn't flagged. Element order.
+  function flaggedSensors(stationId, today = MCO.todayMT()) {
+    const els = elementsById.get(stationId);
+    if (!els) return [];
+    const bySensor = new Map();
+    for (const el of els) {
+      if (!Array.isArray(el.outages)) continue;
+      for (const d of el.outages) {
+        const since = activeSince(d.ranges, today);
+        if (!since) continue;
+        const key = d.sn ?? `${el.code}`;
+        let g = bySensor.get(key);
+        if (!g) { g = { sn: d.sn, addr: d.addr ?? null, since, els: [], twin: false }; bySensor.set(key, g); }
+        if (since < g.since) g.since = since;
+        if (g.addr == null && d.addr != null) g.addr = d.addr;
+        g.els.push(el);
+        if (el.outages.some((o) => o !== d && !activeSince(o.ranges, today))) g.twin = true;
+      }
+    }
+    return [...bySensor.values()].map((g) => ({
+      label: sensorLabel(g), sn: g.sn, addr: g.addr, since: g.since, twin: g.twin,
+    }));
+  }
+  // "Soil probe C @ -20 cm" for a soil probe (every element soil_*, one
+  // depth: the labels share their "@ …" part); otherwise the element labels,
+  // with " (address X)" when AirTable records one. No address → no letter.
+  function sensorLabel(g) {
+    const depths = new Set(g.els.map((e) => (e.label.split(' @ ')[1] || '')));
+    if (g.els.every((e) => e.code.startsWith('soil_')) && depths.size === 1) {
+      const [depth] = depths;
+      return `Soil probe${g.addr ? ' ' + g.addr : ''}${depth ? ' @ ' + depth : ''}`;
+    }
+    return g.els.map((e) => e.label).join(', ') + (g.addr ? ` (address ${g.addr})` : '');
+  }
+  // The station's health detail: `emergent`, silent sensors with no flag
+  // (news); `known`, every flagged sensor (see flaggedSensors). A silent
+  // element counts as known only when EVERY chain behind it is flagged
+  // (knownOutageSince): with one chain unflagged, the silence is news.
   function splitMissing(stationId) {
     const today = MCO.todayMT();
-    const emergent = [], known = [];
-    for (const el of missingElements(stationId)) {
-      const since = knownOutageSince(el, today);
-      if (since) known.push({ ...el, since }); else emergent.push(el);
-    }
-    return { emergent, known };
+    const emergent = missingElements(stationId).filter((el) => !knownOutageSince(el, today));
+    return { emergent, known: flaggedSensors(stationId, today) };
   }
   // Health class: outage when there's no fresh record; otherwise partial if
-  // any silent sensor is unflagged, known if every silent sensor is a flagged
-  // outage. A station whose element list hasn't loaded (or failed) reads as
+  // any silent sensor is unflagged, known if any sensor is flagged (silent
+  // or covered by a reporting twin chain). A station whose element list hasn't loaded (or failed) reads as
   // operational — the legend note keeps that visible.
   function healthKey(stationId, minSince) {
     if (minSince == null || minSince >= FRESH_MINUTES) return 'outage';
@@ -1102,26 +1148,26 @@
   }
 
   // ── Expected element lists (Health mode) ─────────────────────────────────
-  // Cache shape: { v: 2, byStation: { [id]: { t: fetchedMs, els: [[code, label, outages], …] } } }
+  // Cache shape: { v: 3, byStation: { [id]: { t: fetchedMs, els: [[code, label, outages], …] } } }
   // — arrays, not objects, keep ~245 stations small on the github.io origin
-  // this app shares with other MCO apps. `outages` is [[sn, ranges], …], or
+  // this app shares with other MCO apps. `outages` is [[sn, ranges, addr], …], or
   // null when the source didn't carry the windows (see knownOutageSince).
   // Per-station timestamps so a re-instrumented station expires alone.
   function readElementsCache() {
     try {
       const raw = MCO.lsGet(ELEMENTS_CACHE_KEY);
       const obj = raw ? JSON.parse(raw) : null;
-      if (!obj || obj.v !== 2 || typeof obj.byStation !== 'object') return {};
+      if (!obj || obj.v !== 3 || typeof obj.byStation !== 'object') return {};
       return obj.byStation;
     } catch { return {}; }
   }
   function writeElementsCache(byStation) {
-    MCO.lsSet(ELEMENTS_CACHE_KEY, JSON.stringify({ v: 2, byStation }));
+    MCO.lsSet(ELEMENTS_CACHE_KEY, JSON.stringify({ v: 3, byStation }));
   }
   const packEls = (els) => els.map((e) => [e.code, e.label,
-    Array.isArray(e.outages) ? e.outages.map((d) => [d.sn, d.ranges]) : null]);
+    Array.isArray(e.outages) ? e.outages.map((d) => [d.sn, d.ranges, d.addr]) : null]);
   const unpackEls = (rows) => rows.map(([code, label, o]) => ({ code, label,
-    outages: Array.isArray(o) ? o.map(([sn, ranges]) => ({ sn, ranges })) : null }));
+    outages: Array.isArray(o) ? o.map(([sn, ranges, addr]) => ({ sn, ranges, addr: addr ?? null })) : null }));
   // A list that carries outage windows goes stale with AirTable; one that
   // doesn't only with re-instrumentation.
   const hasOutageInfo = (els) => els.length > 0 && els.every((e) => Array.isArray(e.outages));
@@ -1136,8 +1182,9 @@
     elementsFailed.delete(stationId);
   }
   // Dedupe (the endpoint repeats rows), sort by the API's display order. A
-  // row's `outages` ([{serial_number, ranges}], bulk listing only) is kept as
-  // [{sn, ranges}]; without it, null (unknown).
+  // row's `outages` ([{serial_number, sdi12_address, ranges}], bulk listing
+  // only) is kept as [{sn, addr, ranges}]; without it, null (unknown). An
+  // API without `sdi12_address` gives addr null: sensors read by serial.
   function normalizeElements(rows) {
     const byCode = new Map();
     for (const r of rows) {
@@ -1146,6 +1193,7 @@
       const outages = Array.isArray(r.outages)
         ? r.outages.map((d) => ({
           sn: d && d.serial_number != null ? String(d.serial_number) : null,
+          addr: d && typeof d.sdi12_address === 'string' && d.sdi12_address.trim() ? d.sdi12_address.trim() : null,
           ranges: Array.isArray(d && d.ranges) ? d.ranges.filter((x) => Array.isArray(x) && typeof x[0] === 'string') : [],
         }))
         : null;
@@ -1421,7 +1469,7 @@
         missing: emergent.length ? emergent.map(e => e.label).join(', ')
           : elementsById.has(s.station) ? null
           : elementsFailed.has(s.station) ? 'sensor list unavailable' : 'sensor list loading',
-        known: known.length ? known.map(e => `${e.label} (since ${MCO.formatDateStr(e.since)})`).join(', ') : null,
+        known: known.length ? known.map(knownText).join('; ') : null,
         // Power: the class and its reasons, as the sheet shows them.
         ...(() => {
           const prow = powerById.get(s.station);
@@ -1749,7 +1797,7 @@
       if (known.length) {
         const box = el('div', 'pop-missing pop-known');
         const ul = el('ul');
-        for (const e of known) ul.append(el('li', null, `${e.label} — flagged since ${MCO.formatDateStr(e.since)}`));
+        for (const e of known) ul.append(el('li', null, knownText(e)));
         box.append(el('strong', null, 'Known outages'), ul);
         root.insertBefore(box, before);
       }
