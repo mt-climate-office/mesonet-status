@@ -70,6 +70,22 @@
   const ELEMENTS_PERSIST_EVERY    = 40;      // completions between cache writes
   const HEALTH_REFRESH_DEBOUNCE_MS = 500;    // coalesce rebuilds while lists stream in
 
+  // Cameras (Health mode). A HydroMet camera is out when no photo of any view
+  // has landed for 24 h. What landed: the fleet's 48-hour manifest on data2
+  // (mesonet-cameras docs/photo-pipeline.md §2; ~1.8 MB, rewritten every
+  // sweep; only its `jpg` column is trusted on read-back). Which stations
+  // have a camera: the API's /photos/ list (the published schedule). Flags:
+  // /photos/outages/ (AirTable Outages against the camera's serial). The
+  // schedule shoots three times a day at most, so the check runs every 30
+  // minutes, not every 5. A manifest whose own newest photo is 24 h old means
+  // the ingest is down, not every camera: then no camera is judged.
+  const PHOTOS_MANIFEST_URL  = 'https://data2.climate.umt.edu/mesonet/photos/manifest/latest.csv';
+  const PHOTO_STATIONS_URL   = `${API_BASE}/photos/?type=json`;
+  const CAMERA_OUTAGES_URL   = `${API_BASE}/photos/outages/?type=json`;
+  const CAMERA_SILENT_MS     = 24 * 60 * 60 * 1000;
+  const CAMERAS_REFRESH_MS   = 30 * 60 * 1000;
+  const CAMERAS_TIMEOUT_MS   = 30 * 1000;
+
   const SEARCH_FLY_ZOOM         = 11;     // zoom when search/deep-link flies to a station
   const SEARCH_FLY_SPEED        = 1.4;
   // Label collision detection switches on at this zoom
@@ -354,14 +370,41 @@
     }
     return g.els.map((e) => e.label).join(', ') + (g.addr ? ` (address ${g.addr})` : '');
   }
+  // The station's camera: null when it has none, or none can be judged (the
+  // check hasn't loaded, failed, or the manifest itself is stale, or the
+  // camera's first photo is under a day old). Otherwise {silent, last, flag}:
+  // `last` is the newest photo's ms (null: none in the 48-hour manifest);
+  // `flag` is {sn, since} for an active AirTable window, else null.
+  function cameraStatus(stationId, today = MCO.todayMT(), now = Date.now()) {
+    if (!cameraState.loaded || cameraState.stale || !cameraStart.has(stationId)) return null;
+    const start = cameraStart.get(stationId);
+    if (start && start >= MCO.shiftDate(today, -1)) return null;
+    const last = cameraLast.get(stationId) ?? null;
+    let flag = null;
+    for (const d of (cameraFlags && cameraFlags.get(stationId)) || []) {
+      const since = activeSince(d.ranges, today);
+      if (since && (!flag || since < flag.since)) flag = { sn: d.sn, since };
+    }
+    return { silent: last == null || now - last >= CAMERA_SILENT_MS, last, flag };
+  }
+  const cameraSilentText = (last) => last == null ? 'Camera, no photo in 48 hours'
+    : `Camera, no photo since ${MCO.formatStampMT(last)}`;
   // The station's health detail: `emergent`, silent sensors with no flag
   // (news); `known`, every flagged sensor (see flaggedSensors). A silent
   // element counts as known only when EVERY chain behind it is flagged
-  // (knownOutageSince): with one chain unflagged, the silence is news.
+  // (knownOutageSince): with one chain unflagged, the silence is news. The
+  // camera joins either list as one more sensor (cameraStatus).
   function splitMissing(stationId) {
     const today = MCO.todayMT();
     const emergent = missingElements(stationId).filter((el) => !knownOutageSince(el, today));
-    return { emergent, known: flaggedSensors(stationId, today) };
+    const known = flaggedSensors(stationId, today);
+    const cam = cameraStatus(stationId, today);
+    if (cam && cam.flag) {
+      known.push({ label: cam.silent ? cameraSilentText(cam.last) : 'Camera', sn: cam.flag.sn, addr: null, since: cam.flag.since, twin: false });
+    } else if (cam && cam.silent) {
+      emergent.push({ code: 'camera', label: cameraSilentText(cam.last) });
+    }
+    return { emergent, known };
   }
   // Health class: outage when there's no fresh record; otherwise partial if
   // any silent sensor is unflagged, known if any sensor is flagged (silent
@@ -486,6 +529,12 @@
   // (deduped, sorted by sort_order); a station absent from it is "not loaded
   // yet" — elementsFailed tells that apart from "fetch failed this session".
   let elementsById   = new Map();             // station id → [{code, label, outages}]
+  // Cameras: see PHOTOS_MANIFEST_URL. cameraStart: station → 'YYYY-MM-DD'
+  // (first photo); cameraLast: station → ms of its newest photo (absent: none
+  // in 48 h); cameraFlags: station → [{sn, ranges}], or null when the flags
+  // didn't load (then a silent camera reads as new, as sensors do).
+  let cameraStart = new Map(), cameraLast = new Map(), cameraFlags = null;
+  const cameraState = { loaded: false, failed: false, stale: false, flagsFailed: false, at: 0, loading: false };
   let elementsFetchedAt = new Map();          // station id → ms the list was fetched
   let elementsFailed = new Set();
   let _elementsProgress = { done: 0, total: 0, loading: false };
@@ -1015,8 +1064,10 @@
       MCO.ready();
       _loaded = true;
       if (_loadNotice) _loadNotice.close();
-      // Power after the stations, never awaited: it can't delay or fail them.
+      // Power and cameras after the stations, never awaited: they can't
+      // delay or fail them.
       loadPower();
+      loadCameras();
     } catch (err) {
       console.error(err);
       // One notice while the failure lasts, so a retry every interval is not
@@ -1043,6 +1094,7 @@
     if (!_loaded) return loadAll();
     // Its own request and its own failure handling, alongside /latest/.
     loadPower();
+    loadCameras();   // self-throttled to CAMERAS_REFRESH_MS
     try {
       const latest = await MCO.fetchJSON(LATEST_URL, { cache: 'no-store' });
       ingestLatest(latest);
@@ -1123,6 +1175,85 @@
     }
     maybeOpenPowerView();
   }
+  // ── Cameras (Health mode) ────────────────────────────────────────────────
+  // At most every CAMERAS_REFRESH_MS. Never awaited and never throws: a
+  // failure keeps the last good check (or none), and the legend note says so.
+  async function loadCameras() {
+    const now = Date.now();
+    if (cameraState.loading || (cameraState.at && now - cameraState.at < CAMERAS_REFRESH_MS)) return;
+    cameraState.loading = true;
+    try {
+      const [manifest, list, flags] = await Promise.allSettled([
+        fetch(PHOTOS_MANIFEST_URL, { signal: AbortSignal.timeout(CAMERAS_TIMEOUT_MS) }).then((r) => {
+          if (!r.ok) throw new Error(`photo manifest HTTP ${r.status}`);
+          return r.text();
+        }),
+        MCO.fetchJSON(PHOTO_STATIONS_URL, { timeoutMs: CAMERAS_TIMEOUT_MS }),
+        MCO.fetchJSON(CAMERA_OUTAGES_URL, { timeoutMs: CAMERAS_TIMEOUT_MS }),
+      ]);
+      if (manifest.status !== 'fulfilled') throw manifest.reason;
+      if (list.status !== 'fulfilled') throw list.reason;
+      const last = newestPhotos(manifest.value);
+      if (!Array.isArray(list.value) || !list.value.length) throw new Error('photo station list empty or malformed');
+      const starts = new Map();
+      for (const r of list.value) {
+        if (r && typeof r['Station ID'] === 'string') starts.set(r['Station ID'], typeof r['Photo Start Date'] === 'string' ? r['Photo Start Date'] : null);
+      }
+      cameraStart = starts;
+      cameraLast = last.byStation;
+      cameraState.stale = last.newest == null || now - last.newest >= CAMERA_SILENT_MS;
+      if (flags.status === 'fulfilled' && Array.isArray(flags.value)) {
+        const byStation = new Map();
+        for (const r of flags.value) {
+          if (!r || typeof r.station !== 'string') continue;
+          const ranges = Array.isArray(r.ranges) ? r.ranges.filter((x) => Array.isArray(x) && typeof x[0] === 'string') : [];
+          if (!byStation.has(r.station)) byStation.set(r.station, []);
+          byStation.get(r.station).push({ sn: r.serial_number != null ? String(r.serial_number) : null, ranges });
+        }
+        cameraFlags = byStation;
+        cameraState.flagsFailed = false;
+      } else {
+        console.warn('Camera outage flags unavailable:', flags.reason ? flags.reason.message : 'malformed');
+        cameraFlags = null;
+        cameraState.flagsFailed = true;
+      }
+      cameraState.loaded = true;
+      cameraState.failed = false;
+      cameraState.at = now;
+      const silent = [...cameraStart.keys()].filter((id) => { const c = cameraStatus(id); return c && c.silent; });
+      console.info(`Cameras: ${cameraStart.size} scheduled, ${silent.length} with no photo in 24 h`, silent,
+        cameraState.stale ? '(manifest stale: not judged)' : '');
+    } catch (err) {
+      console.warn('Camera check unavailable:', err.message);
+      cameraState.failed = true;
+    } finally {
+      cameraState.loading = false;
+    }
+    scheduleHealthRefresh();
+    renderLegendNote();
+  }
+  // The 48-hour manifest → {byStation: Map<station, newest capture ms>,
+  // newest}. Columns found by header name; a row counts only with a `jpg`
+  // (the one trusted column) and a parseable `captured_utc`. Fields carry no
+  // commas (kit photos/mco-photos.js, parseManifest).
+  function newestPhotos(csv) {
+    const lines = String(csv || '').replace(/\r/g, '').trim().split('\n');
+    const header = (lines[0] || '').split(',').map((h) => h.trim());
+    const iSt = header.indexOf('station'), iAt = header.indexOf('captured_utc'), iJpg = header.indexOf('jpg');
+    if (iSt < 0 || iAt < 0 || iJpg < 0 || lines.length < 2) throw new Error('photo manifest empty or malformed');
+    const byStation = new Map();
+    let newest = null;
+    for (let i = 1; i < lines.length; i++) {
+      const f = lines[i].split(',');
+      const st = (f[iSt] || '').trim(), jpg = (f[iJpg] || '').trim();
+      const t = Date.parse((f[iAt] || '').trim());
+      if (!st || !jpg || !Number.isFinite(t)) continue;
+      if (!(byStation.get(st) >= t)) byStation.set(st, t);
+      if (newest == null || t > newest) newest = t;
+    }
+    return { byStation, newest };
+  }
+
   // One notice while the failure lasts, and only in Power mode: the other
   // modes don't use the data.
   function showPowerNotice() {
@@ -1532,6 +1663,10 @@
         txt = [
           u ? `${u} station${u === 1 ? '' : 's'} without sensor list` : '',
           f ? `Outage flags unavailable for ${f} station${f === 1 ? '' : 's'}` : '',
+          cameraState.failed && !cameraState.loaded ? 'Camera check unavailable'
+            : cameraState.failed ? 'Camera check refresh failed; showing the last check'
+            : cameraState.stale ? 'No new photos network-wide in 24 hours; cameras not checked'
+            : cameraState.flagsFailed ? 'Camera outage flags unavailable' : '',
         ].filter(Boolean).join(' · ');
       }
     }
