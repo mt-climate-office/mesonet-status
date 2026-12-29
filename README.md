@@ -52,7 +52,8 @@ Values are case-insensitive. Lists take `+`, spaces or commas.
   - `stations/<station>.parquet` loads when its Power data dialog opens.
 
 Each poll is merged into the stored records, because the latest endpoint sometimes drops a station.
-Sensor lists are cached in `localStorage` as `mco-status-elements-v2`. Clear it to force a refetch.
+Known outages are listed per flagged sensor, by SDI-12 address (`sdi12_address`) and serial number. A flag on one chain of a dual soil depth counts even while the twin reports.
+Sensor lists are cached in `localStorage` as `mco-status-elements-v3`. Clear it to force a refetch.
 Station details link to the dashboard at `https://mesonet.climate.umt.edu/dash/?s=<id>`.
 Cutover: change `MESONET_ORIGIN` in `app.js` and the CSP `connect-src`.
 
