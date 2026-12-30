@@ -78,8 +78,11 @@
   // /photos/outages/ (AirTable Outages against the camera's serial). The
   // schedule shoots three times a day at most, so the check runs every 30
   // minutes, not every 5. A manifest whose own newest photo is 24 h old means
-  // the ingest is down, not every camera: then no camera is judged.
+  // the ingest is down, not every camera: then no camera is judged. A camera
+  // absent from that manifest gets its last photo from its own monthly
+  // manifests, one per local month, 404 for a month with no photos.
   const PHOTOS_MANIFEST_URL  = 'https://data2.climate.umt.edu/mesonet/photos/manifest/latest.csv';
+  const PHOTOS_MONTH_URL     = (id, ym) => `https://data2.climate.umt.edu/mesonet/photos/manifest/${id}/${id}_${ym}.csv`;
   const PHOTO_STATIONS_URL   = `${API_BASE}/photos/?type=json`;
   const CAMERA_OUTAGES_URL   = `${API_BASE}/photos/outages/?type=json`;
   const CAMERA_SILENT_MS     = 24 * 60 * 60 * 1000;
@@ -373,7 +376,8 @@
   // The station's camera: null when it has none, or none can be judged (the
   // check hasn't loaded, failed, or the manifest itself is stale, or the
   // camera's first photo is under a day old). Otherwise {silent, last, flag}:
-  // `last` is the newest photo's ms (null: none in the 48-hour manifest);
+  // `last` is the newest photo's ms (null: none in 48 hours, and the older
+  // one not found, or not yet: findOlderPhotos);
   // `flag` is {sn, since} for an active AirTable window, else null.
   function cameraStatus(stationId, today = MCO.todayMT(), now = Date.now()) {
     if (!cameraState.loaded || cameraState.stale || !cameraStart.has(stationId)) return null;
@@ -387,8 +391,17 @@
     }
     return { silent: last == null || now - last >= CAMERA_SILENT_MS, last, flag };
   }
-  const cameraSilentText = (last) => last == null ? 'Camera, no photo in 48 hours'
-    : `Camera, no photo since ${MCO.formatStampMT(last)}`;
+  // The year shows only when it isn't this one: a camera can be out for months.
+  function cameraSilentText(last) {
+    if (last == null) return 'Camera, no photo in 48 hours';
+    const year = new Date(last).toLocaleDateString('en-CA', { timeZone: MCO.TZ }).slice(0, 4);
+    const stamp = year === MCO.todayMT().slice(0, 4) ? MCO.formatStampMT(last)
+      : new Date(last).toLocaleString('en-US', {
+        timeZone: MCO.TZ, year: 'numeric', month: 'short', day: 'numeric',
+        hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+      });
+    return `Camera, no photo since ${stamp}`;
+  }
   // The station's health detail: `emergent`, silent sensors with no flag
   // (news); `known`, every flagged sensor (see flaggedSensors). A silent
   // element counts as known only when EVERY chain behind it is flagged
@@ -530,8 +543,8 @@
   // yet" — elementsFailed tells that apart from "fetch failed this session".
   let elementsById   = new Map();             // station id → [{code, label, outages}]
   // Cameras: see PHOTOS_MANIFEST_URL. cameraStart: station → 'YYYY-MM-DD'
-  // (first photo); cameraLast: station → ms of its newest photo (absent: none
-  // in 48 h); cameraFlags: station → [{sn, ranges}], or null when the flags
+  // (first photo); cameraLast: station → ms of its newest photo (absent: not
+  // known); cameraFlags: station → [{sn, ranges}], or null when the flags
   // didn't load (then a silent camera reads as new, as sensors do).
   let cameraStart = new Map(), cameraLast = new Map(), cameraFlags = null;
   const cameraState = { loaded: false, failed: false, stale: false, flagsFailed: false, at: 0, loading: false };
@@ -1199,6 +1212,10 @@
       for (const r of list.value) {
         if (r && typeof r['Station ID'] === 'string') starts.set(r['Station ID'], typeof r['Photo Start Date'] === 'string' ? r['Photo Start Date'] : null);
       }
+      // Keep a last photo already found for a camera that is still absent.
+      for (const id of starts.keys()) {
+        if (!last.byStation.has(id) && cameraLast.has(id)) last.byStation.set(id, cameraLast.get(id));
+      }
       cameraStart = starts;
       cameraLast = last.byStation;
       cameraState.stale = last.newest == null || now - last.newest >= CAMERA_SILENT_MS;
@@ -1231,8 +1248,34 @@
     }
     scheduleHealthRefresh();
     renderLegendNote();
+    findOlderPhotos();
   }
-  // The 48-hour manifest → {byStation: Map<station, newest capture ms>,
+  // The last photo of each camera with none in the 48-hour manifest: its
+  // monthly manifests, newest first, back to its first photo. Never awaited
+  // and never throws: until one is found the text says "in 48 hours".
+  async function findOlderPhotos() {
+    if (!cameraState.loaded || cameraState.stale) return;
+    const into = cameraLast;
+    const ids = [...cameraStart.keys()].filter((id) => cameraStart.get(id) && !into.has(id));
+    await mapLimit(ids, ELEMENTS_CONCURRENCY, async (id) => {
+      try {
+        const first = cameraStart.get(id).slice(0, 7);
+        for (let ym = MCO.todayMT().slice(0, 7); ym >= first; ym = MCO.shiftDate(`${ym}-01`, -1).slice(0, 7)) {
+          const r = await fetch(PHOTOS_MONTH_URL(id, ym), { signal: AbortSignal.timeout(CAMERAS_TIMEOUT_MS) });
+          if (r.status === 404) continue;
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const t = newestPhotos(await r.text()).byStation.get(id);
+          if (t == null) continue;
+          into.set(id, t);
+          scheduleHealthRefresh();
+          return;
+        }
+      } catch (err) {
+        console.warn(`Last photo lookup for ${id} failed:`, err.message);
+      }
+    });
+  }
+  // A photo manifest, 48-hour or monthly → {byStation: Map<station, newest capture ms>,
   // newest}. Columns found by header name; a row counts only with a `jpg`
   // (the one trusted column) and a parseable `captured_utc`. Fields carry no
   // commas (kit photos/mco-photos.js, parseManifest).
