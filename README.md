@@ -45,7 +45,7 @@ Values are case-insensitive. Lists take `+`, spaces or commas.
 - Stations: https://mesonet.climate.umt.edu/api/stations/?type=json
 - Latest record, polled every 5 minutes: https://mesonet.climate.umt.edu/api/latest/?type=json
 - Expected sensors and flagged outages: https://mesonet.climate.umt.edu/api/elements/?all=true&type=json
-- Cameras (Health mode), every 30 minutes: the 48-hour photo manifest https://data2.climate.umt.edu/mesonet/photos/manifest/latest.csv, the stations with cameras https://mesonet.climate.umt.edu/api/photos/?type=json, and their AirTable outage flags https://mesonet.climate.umt.edu/api/photos/outages/?type=json. A camera with no photo in 24 hours is an outage, known if flagged. If the manifest's newest photo is itself 24 hours old, no camera is judged.
+- Cameras (Health mode), every 30 minutes: the 48-hour photo manifest https://data2.climate.umt.edu/mesonet/photos/manifest/latest.csv, the stations with cameras https://mesonet.climate.umt.edu/api/photos/?type=json, and their AirTable outage flags https://mesonet.climate.umt.edu/api/photos/outages/?type=json. A camera with no photo in 24 hours is an outage, known if flagged. If the manifest's newest photo is itself 24 hours old, no camera is judged. The last photo of a camera missing from that manifest comes from its monthly manifests, `https://data2.climate.umt.edu/mesonet/photos/manifest/<station>/<station>_<YYYY-MM>.csv`.
 - Per-station fallback when `all=true` is not served: `https://mesonet.climate.umt.edu/api/elements/<station>/?type=json`
 - State, reservation and county outlines in `data/`, built by `data.R`.
 - Station power (HydroMet), every 2 hours: https://data2.climate.umt.edu/mesonet/power/
